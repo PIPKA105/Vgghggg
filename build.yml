@@ -1,0 +1,121 @@
+name: Build YT Glass RU
+
+# Запускается сам:
+#  - при загрузке/обновлении файлов проекта (push),
+#  - при публикации Release с приложенным .apkm (release),
+#  - вручную (workflow_dispatch) со ссылкой на пакет YouTube.
+on:
+  push:
+    branches: [main, master]
+    paths-ignore: ["**.md"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      apkm_url:
+        description: "Прямая ссылка на .apkm/.apks/.xapk/.apk YouTube (необязательно)"
+        required: false
+        default: ""
+        type: string
+      languages:
+        description: "Какие языковые сплиты оставить"
+        default: "ru,en,uk"
+        type: string
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    # публикация служебного релиза build-latest не должна запускать новую сборку
+    if: ${{ !(github.event_name == 'release' && github.event.release.tag_name == 'build-latest') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ORG_GRADLE_PROJECT_githubPackagesUsername: ${{ github.actor }}
+      ORG_GRADLE_PROJECT_githubPackagesPassword: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Найти проект (распакованный или в виде .zip в корне репозитория)
+        run: |
+          set -e
+          if [ -f scripts/ci.sh ]; then
+            PROJ=.
+          else
+            PROJ=""
+            for z in *.zip; do
+              [ -f "$z" ] || continue
+              if grep -q 'scripts/ci.sh' < <(unzip -Z1 "$z"); then
+                rm -rf _proj; mkdir _proj; unzip -q "$z" -d _proj
+                PROJ="$(dirname "$(dirname "$(find _proj -path '*/scripts/ci.sh' | head -n1)")")"
+                break
+              fi
+            done
+            [ -n "$PROJ" ] || { echo "::error::Проект не найден: загрузите yt-glass-ru.zip в корень репозитория (или распакованные файлы)."; exit 1; }
+          fi
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # постоянная подпись: keystore создаётся при первой сборке и берётся из кэша
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJ }}/keystore
+          key: glassru-keystore-v1
+
+      - name: Собрать APK
+        id: build
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_URL: ${{ inputs.apkm_url }}
+          LANGS: ${{ inputs.languages || 'ru,en,uk' }}
+          REPO_ROOT: ${{ github.workspace }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set +e
+          bash "$PROJ/scripts/ci.sh"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            echo "### Пакет YouTube не найден" >> "$GITHUB_STEP_SUMMARY"
+            echo "Создайте **Release**, приложите к нему \`.apkm\` и опубликуйте — сборка стартует сама." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [ "$rc" -eq 0 ] || exit "$rc"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.built == 'true'
+        with:
+          name: YT-Glass-RU
+          path: ${{ env.PROJ }}/out/YT-Glass-RU.apk
+          if-no-files-found: error
+
+      - name: Приложить APK к Release
+        if: steps.build.outputs.built == 'true'
+        run: |
+          cd "$PROJ"
+          TAG="$(cat work/release_tag 2>/dev/null || true)"
+          if [ -z "$TAG" ]; then
+            TAG=build-latest
+            gh release view "$TAG" >/dev/null 2>&1 || \
+              gh release create "$TAG" --title "Последняя сборка" --notes "Автосборка YT Glass RU" --prerelease --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" out/YT-Glass-RU.apk --clobber
+          echo "### APK готов" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          
